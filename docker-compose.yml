@@ -1,0 +1,332 @@
+services:
+
+  postgres:
+    image: postgres:16-alpine
+    container_name: cloudkitchenx-postgres
+    environment:
+      POSTGRES_DB: cloudkitchenx
+      POSTGRES_USER: cloudkitchenx
+      POSTGRES_PASSWORD: ${CLOUDKITCHENX_POSTGRES_PASSWORD:-cloudkitchenx_dev}
+    ports:
+      - "5432:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U cloudkitchenx -d cloudkitchenx"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  redis:
+    image: redis:7.4-alpine
+    container_name: cloudkitchenx-redis
+    command: ["redis-server", "--appendonly", "yes"]
+    ports:
+      - "6379:6379"
+    volumes:
+      - redis_data:/data
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+
+  localstack:
+    image: localstack/localstack:3.8.0
+    container_name: cloudkitchenx-localstack
+    environment:
+      SERVICES: sns,sqs
+      AWS_DEFAULT_REGION: ${CLOUDKITCHENX_AWS_REGION:-us-east-1}
+      AWS_ACCESS_KEY_ID: ${CLOUDKITCHENX_AWS_ACCESS_KEY:-test}
+      AWS_SECRET_ACCESS_KEY: ${CLOUDKITCHENX_AWS_SECRET_KEY:-test}
+      PERSISTENCE: 1
+    ports:
+      - "4566:4566"
+    volumes:
+      - ./infrastructure/localstack/init:/etc/localstack/init/ready.d:ro
+      - localstack_data:/var/lib/localstack
+    healthcheck:
+      test: ["CMD-SHELL", "awslocal sqs list-queues >/dev/null 2>&1"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+
+  mailpit:
+    image: axllent/mailpit:v1.20
+    container_name: cloudkitchenx-mailpit
+    ports:
+      - "1025:1025"
+      - "8025:8025"
+    healthcheck:
+      test: ["CMD-SHELL", "wget --spider -q http://localhost:8025 || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  zipkin:
+    image: openzipkin/zipkin:3.5
+    container_name: cloudkitchenx-zipkin
+    ports:
+      - "9411:9411"
+
+  prometheus:
+    image: prom/prometheus:v2.54.1
+    container_name: cloudkitchenx-prometheus
+    command:
+      - "--config.file=/etc/prometheus/prometheus.yml"
+      - "--storage.tsdb.path=/prometheus"
+    ports:
+      - "9090:9090"
+    volumes:
+      - ./observability/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - prometheus_data:/prometheus
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+
+  grafana:
+    image: grafana/grafana:11.1.0
+    container_name: cloudkitchenx-grafana
+    ports:
+      - "3000:3000"
+    environment:
+      GF_SECURITY_ADMIN_USER: ${CLOUDKITCHENX_GRAFANA_ADMIN_USER:-admin}
+      GF_SECURITY_ADMIN_PASSWORD: ${CLOUDKITCHENX_GRAFANA_ADMIN_PASSWORD:-admin}
+    volumes:
+      - grafana_data:/var/lib/grafana
+      - ./observability/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./observability/grafana/dashboards:/var/lib/grafana/dashboards:ro
+    depends_on:
+      - prometheus
+
+  identity-service:
+    build:
+      context: .
+      dockerfile: identity-service/Dockerfile
+    container_name: cloudkitchenx-identity-service
+    environment:
+      SPRING_PROFILES_ACTIVE: local
+      SPRING_DATASOURCE_URL: jdbc:postgresql://postgres:5432/cloudkitchenx
+      SPRING_DATASOURCE_USERNAME: cloudkitchenx
+      SPRING_DATASOURCE_PASSWORD: ${CLOUDKITCHENX_POSTGRES_PASSWORD:-cloudkitchenx_dev}
+      MANAGEMENT_ZIPKIN_TRACING_ENDPOINT: http://zipkin:9411/api/v2/spans
+      CLOUDKITCHENX_JWT_SECRET: ${CLOUDKITCHENX_JWT_SECRET:-cloudkitchenx-compose-jwt-signing-secret-key-change-me}
+      CLOUDKITCHENX_MESSAGING_AWS_ENABLED: "true"
+      CLOUDKITCHENX_MESSAGING_AWS_ENDPOINT: http://localstack:4566
+      CLOUDKITCHENX_MESSAGING_AWS_REGION: ${CLOUDKITCHENX_AWS_REGION:-us-east-1}
+      CLOUDKITCHENX_MESSAGING_AWS_ACCESS_KEY: ${CLOUDKITCHENX_AWS_ACCESS_KEY:-test}
+      CLOUDKITCHENX_MESSAGING_AWS_SECRET_KEY: ${CLOUDKITCHENX_AWS_SECRET_KEY:-test}
+      CLOUDKITCHENX_MESSAGING_AWS_USER_REGISTERED_TOPIC: user-registered-events
+    ports:
+      - "8081:8081"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      localstack:
+        condition: service_healthy
+
+  user-service:
+    build:
+      context: .
+      dockerfile: user-service/Dockerfile
+    container_name: cloudkitchenx-user-service
+    environment:
+      SPRING_PROFILES_ACTIVE: local
+      SPRING_DATASOURCE_URL: jdbc:postgresql://postgres:5432/cloudkitchenx
+      SPRING_DATASOURCE_USERNAME: cloudkitchenx
+      SPRING_DATASOURCE_PASSWORD: ${CLOUDKITCHENX_POSTGRES_PASSWORD:-cloudkitchenx_dev}
+      MANAGEMENT_ZIPKIN_TRACING_ENDPOINT: http://zipkin:9411/api/v2/spans
+      CLOUDKITCHENX_MESSAGING_AWS_ENABLED: "true"
+      CLOUDKITCHENX_MESSAGING_AWS_ENDPOINT: http://localstack:4566
+      CLOUDKITCHENX_MESSAGING_AWS_REGION: ${CLOUDKITCHENX_AWS_REGION:-us-east-1}
+      CLOUDKITCHENX_MESSAGING_AWS_ACCESS_KEY: ${CLOUDKITCHENX_AWS_ACCESS_KEY:-test}
+      CLOUDKITCHENX_MESSAGING_AWS_SECRET_KEY: ${CLOUDKITCHENX_AWS_SECRET_KEY:-test}
+      CLOUDKITCHENX_MESSAGING_AWS_USER_REGISTERED_QUEUE: user-registered-events-queue
+    ports:
+      - "8082:8082"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      localstack:
+        condition: service_healthy
+
+  restaurant-service:
+    build:
+      context: .
+      dockerfile: restaurant-service/Dockerfile
+    container_name: cloudkitchenx-restaurant-service
+    environment:
+      SPRING_PROFILES_ACTIVE: local
+      SPRING_DATASOURCE_URL: jdbc:postgresql://postgres:5432/cloudkitchenx
+      SPRING_DATASOURCE_USERNAME: cloudkitchenx
+      SPRING_DATASOURCE_PASSWORD: ${CLOUDKITCHENX_POSTGRES_PASSWORD:-cloudkitchenx_dev}
+      MANAGEMENT_ZIPKIN_TRACING_ENDPOINT: http://zipkin:9411/api/v2/spans
+      CLOUDKITCHENX_REDIS_HOST: redis
+      CLOUDKITCHENX_REDIS_PORT: 6379
+      CLOUDKITCHENX_MESSAGING_AWS_ENABLED: "true"
+      CLOUDKITCHENX_MESSAGING_AWS_ENDPOINT: http://localstack:4566
+      CLOUDKITCHENX_MESSAGING_AWS_REGION: ${CLOUDKITCHENX_AWS_REGION:-us-east-1}
+      CLOUDKITCHENX_MESSAGING_AWS_ACCESS_KEY: ${CLOUDKITCHENX_AWS_ACCESS_KEY:-test}
+      CLOUDKITCHENX_MESSAGING_AWS_SECRET_KEY: ${CLOUDKITCHENX_AWS_SECRET_KEY:-test}
+      CLOUDKITCHENX_MESSAGING_AWS_RESTAURANT_EVENTS_TOPIC: restaurant-events
+      CLOUDKITCHENX_MESSAGING_AWS_INVENTORY_RESERVATION_REQUESTS_QUEUE: inventory-reservation-requests-queue
+    ports:
+      - "8083:8083"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      localstack:
+        condition: service_healthy
+
+  order-service:
+    build:
+      context: .
+      dockerfile: order-service/Dockerfile
+    container_name: cloudkitchenx-order-service
+    environment:
+      SPRING_PROFILES_ACTIVE: local
+      SPRING_DATASOURCE_URL: jdbc:postgresql://postgres:5432/cloudkitchenx
+      SPRING_DATASOURCE_USERNAME: cloudkitchenx
+      SPRING_DATASOURCE_PASSWORD: ${CLOUDKITCHENX_POSTGRES_PASSWORD:-cloudkitchenx_dev}
+      MANAGEMENT_ZIPKIN_TRACING_ENDPOINT: http://zipkin:9411/api/v2/spans
+      CLOUDKITCHENX_MESSAGING_AWS_ENDPOINT: http://localstack:4566
+      CLOUDKITCHENX_MESSAGING_AWS_REGION: ${CLOUDKITCHENX_AWS_REGION:-us-east-1}
+      CLOUDKITCHENX_MESSAGING_AWS_ACCESS_KEY: ${CLOUDKITCHENX_AWS_ACCESS_KEY:-test}
+      CLOUDKITCHENX_MESSAGING_AWS_SECRET_KEY: ${CLOUDKITCHENX_AWS_SECRET_KEY:-test}
+      CLOUDKITCHENX_MESSAGING_AWS_PAYMENT_REQUESTS_TOPIC: payment-requests
+      CLOUDKITCHENX_MESSAGING_AWS_PAYMENT_REFUND_REQUESTS_TOPIC: payment-refund-requests
+      CLOUDKITCHENX_MESSAGING_AWS_ORDER_EVENTS_TOPIC: order-events
+      CLOUDKITCHENX_MESSAGING_AWS_INVENTORY_RESERVATION_REQUESTS_TOPIC: inventory-reservation-requests
+      CLOUDKITCHENX_MESSAGING_AWS_PAYMENT_EVENTS_QUEUE: payment-events-queue
+      CLOUDKITCHENX_MESSAGING_AWS_RESTAURANT_EVENTS_QUEUE: restaurant-events-queue
+      CLOUDKITCHENX_MESSAGING_AWS_DELIVERY_EVENTS_QUEUE: delivery-events-queue
+      CLOUDKITCHENX_ORDER_RESTAURANT_BASE_URL: http://restaurant-service:8083
+    ports:
+      - "8084:8084"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      localstack:
+        condition: service_healthy
+
+  payment-service:
+    build:
+      context: .
+      dockerfile: payment-service/Dockerfile
+    container_name: cloudkitchenx-payment-service
+    environment:
+      SPRING_PROFILES_ACTIVE: local
+      SPRING_DATASOURCE_URL: jdbc:postgresql://postgres:5432/cloudkitchenx
+      SPRING_DATASOURCE_USERNAME: cloudkitchenx
+      SPRING_DATASOURCE_PASSWORD: ${CLOUDKITCHENX_POSTGRES_PASSWORD:-cloudkitchenx_dev}
+      MANAGEMENT_ZIPKIN_TRACING_ENDPOINT: http://zipkin:9411/api/v2/spans
+      CLOUDKITCHENX_MESSAGING_AWS_ENDPOINT: http://localstack:4566
+      CLOUDKITCHENX_MESSAGING_AWS_REGION: ${CLOUDKITCHENX_AWS_REGION:-us-east-1}
+      CLOUDKITCHENX_MESSAGING_AWS_ACCESS_KEY: ${CLOUDKITCHENX_AWS_ACCESS_KEY:-test}
+      CLOUDKITCHENX_MESSAGING_AWS_SECRET_KEY: ${CLOUDKITCHENX_AWS_SECRET_KEY:-test}
+      CLOUDKITCHENX_MESSAGING_AWS_PAYMENT_REQUESTS_QUEUE: payment-requests-queue
+      CLOUDKITCHENX_MESSAGING_AWS_PAYMENT_REFUND_REQUESTS_QUEUE: payment-refund-requests-queue
+      CLOUDKITCHENX_MESSAGING_AWS_PAYMENT_EVENTS_TOPIC: payment-events
+    ports:
+      - "8085:8085"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      localstack:
+        condition: service_healthy
+
+  delivery-service:
+    build:
+      context: .
+      dockerfile: delivery-service/Dockerfile
+    container_name: cloudkitchenx-delivery-service
+    environment:
+      SPRING_PROFILES_ACTIVE: local
+      SPRING_DATASOURCE_URL: jdbc:postgresql://postgres:5432/cloudkitchenx
+      SPRING_DATASOURCE_USERNAME: cloudkitchenx
+      SPRING_DATASOURCE_PASSWORD: ${CLOUDKITCHENX_POSTGRES_PASSWORD:-cloudkitchenx_dev}
+      MANAGEMENT_ZIPKIN_TRACING_ENDPOINT: http://zipkin:9411/api/v2/spans
+      CLOUDKITCHENX_MESSAGING_AWS_ENABLED: "true"
+      CLOUDKITCHENX_MESSAGING_AWS_ENDPOINT: http://localstack:4566
+      CLOUDKITCHENX_MESSAGING_AWS_REGION: ${CLOUDKITCHENX_AWS_REGION:-us-east-1}
+      CLOUDKITCHENX_MESSAGING_AWS_ACCESS_KEY: ${CLOUDKITCHENX_AWS_ACCESS_KEY:-test}
+      CLOUDKITCHENX_MESSAGING_AWS_SECRET_KEY: ${CLOUDKITCHENX_AWS_SECRET_KEY:-test}
+      CLOUDKITCHENX_MESSAGING_AWS_ORDER_EVENTS_QUEUE: order-events-queue
+      CLOUDKITCHENX_MESSAGING_AWS_DELIVERY_EVENTS_TOPIC: delivery-events
+    ports:
+      - "8086:8086"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      localstack:
+        condition: service_healthy
+
+  notification-service:
+    build:
+      context: .
+      dockerfile: notification-service/Dockerfile
+    container_name: cloudkitchenx-notification-service
+    environment:
+      SPRING_PROFILES_ACTIVE: local
+      SPRING_DATASOURCE_URL: jdbc:postgresql://postgres:5432/cloudkitchenx
+      SPRING_DATASOURCE_USERNAME: cloudkitchenx
+      SPRING_DATASOURCE_PASSWORD: ${CLOUDKITCHENX_POSTGRES_PASSWORD:-cloudkitchenx_dev}
+      MANAGEMENT_ZIPKIN_TRACING_ENDPOINT: http://zipkin:9411/api/v2/spans
+      CLOUDKITCHENX_MESSAGING_AWS_ENABLED: "true"
+      CLOUDKITCHENX_MESSAGING_AWS_ENDPOINT: http://localstack:4566
+      CLOUDKITCHENX_MESSAGING_AWS_REGION: ${CLOUDKITCHENX_AWS_REGION:-us-east-1}
+      CLOUDKITCHENX_MESSAGING_AWS_ACCESS_KEY: ${CLOUDKITCHENX_AWS_ACCESS_KEY:-test}
+      CLOUDKITCHENX_MESSAGING_AWS_SECRET_KEY: ${CLOUDKITCHENX_AWS_SECRET_KEY:-test}
+      CLOUDKITCHENX_MESSAGING_AWS_NOTIFICATION_QUEUE: notification-queue
+      CLOUDKITCHENX_NOTIFICATION_USER_SERVICE_BASE_URL: http://user-service:8082
+      CLOUDKITCHENX_NOTIFICATION_ORDER_SERVICE_BASE_URL: http://order-service:8084
+      CLOUDKITCHENX_NOTIFICATION_INTERNAL_USER_ID: ${CLOUDKITCHENX_NOTIFICATION_INTERNAL_USER_ID:-00000000-0000-0000-0000-000000000001}
+      CLOUDKITCHENX_NOTIFICATION_EMAIL_FROM: ${CLOUDKITCHENX_NOTIFICATION_EMAIL_FROM:-no-reply@cloudkitchenx.local}
+      SPRING_MAIL_HOST: mailpit
+      SPRING_MAIL_PORT: 1025
+      SPRING_MAIL_PROPERTIES_MAIL_SMTP_AUTH: "false"
+      SPRING_MAIL_PROPERTIES_MAIL_SMTP_STARTTLS_ENABLE: "false"
+    ports:
+      - "8087:8087"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      localstack:
+        condition: service_healthy
+      mailpit:
+        condition: service_healthy
+
+  api-gateway:
+    build:
+      context: .
+      dockerfile: api-gateway/Dockerfile
+    container_name: cloudkitchenx-api-gateway
+    environment:
+      MANAGEMENT_ZIPKIN_TRACING_ENDPOINT: http://zipkin:9411/api/v2/spans
+      CLOUDKITCHENX_REDIS_HOST: redis
+      CLOUDKITCHENX_GATEWAY_IDENTITY_BASE_URL: http://identity-service:8081
+      CLOUDKITCHENX_GATEWAY_USER_BASE_URL: http://user-service:8082
+      CLOUDKITCHENX_GATEWAY_RESTAURANT_BASE_URL: http://restaurant-service:8083
+      CLOUDKITCHENX_GATEWAY_ORDER_BASE_URL: http://order-service:8084
+      CLOUDKITCHENX_GATEWAY_PAYMENT_BASE_URL: http://payment-service:8085
+      CLOUDKITCHENX_GATEWAY_DELIVERY_BASE_URL: http://delivery-service:8086
+      CLOUDKITCHENX_GATEWAY_NOTIFICATION_BASE_URL: http://notification-service:8087
+    ports:
+      - "8080:8080"
+    depends_on:
+      redis:
+        condition: service_healthy
+
+volumes:
+  postgres_data:
+  redis_data:
+  localstack_data:
+  prometheus_data:
+  grafana_data:
+

@@ -1,0 +1,12 @@
+apiVersion: 1
+
+providers:
+  - name: CloudKitchenX Dashboards
+    orgId: 1
+    folder: CloudKitchenX
+    type: file
+    disableDeletion: false
+    editable: true
+    options:
+      path: /var/lib/grafana/dashboards
+
